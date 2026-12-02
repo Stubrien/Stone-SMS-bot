@@ -45,6 +45,7 @@
 const Anthropic = require('@anthropic-ai/sdk');
 const twilio = require('twilio');
 const away = require('./alex-away'); // team leave (Stu, 10 Nov)
+const area = require('./alex-area'); // service area check for social enquiries (Stu, 2 Dec)
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 const twilioClient = twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
@@ -1176,6 +1177,7 @@ async function handleVendorSMS(from, body) {
 
   // New-lead conversation (Alex engaging): reply straight away within firm limits – no approval
   const nl = getState(lead);
+  if (nl.flow === 'newlead' && nl.phase === 'outside') { await handleOutsideReply(lead, from, text); return true; }
   if (nl.flow === 'newlead' && ['engaging', 'noreply_asked', 'chasing', 'conversing'].includes(nl.phase)) {
     await handleNewLeadReply(lead, from, text);
     return true;
@@ -2269,6 +2271,108 @@ async function unqStep(lead, state, c, agent) {
   }
 }
 
+// ---- Outside our service area (Stu, 2 Dec 2026)
+// Social-media enquiries (new and unqualified) for a property more than ~20 km from central Ballarat: Alex texts them
+// that we can't give accurate data and feedback that far out, offers help if they're buying in the Ballarat area, and
+// closes the card (Lost / Not Progressing – Outside service area). No agent alert; it goes in the 5pm summary.
+// If they reply that they want to buy around Ballarat, Alex starts a buyer brief.
+const OUTSIDE_REASON = 'Outside service area';
+function outsideText(f) {
+  const first = firstName(f[L.name]);
+  const usable = first && !/\d/.test(first);
+  return plainSMS(`${usable ? 'Hi ' + first : 'Hi there'}, it's Alex from Stone Real Estate Ballarat - thanks for your enquiry. ` +
+    `It looks like your property is located outside our service area (about ${area.RADIUS_KM}km around Ballarat), so we're not in a position to provide accurate data and feedback on it. ` +
+    `If you're looking to buy in the Ballarat area though, just let me know.`);
+}
+// Returns true when the card was handled as outside the area (the caller then does nothing else)
+async function maybeOutsideArea(leadId, address) {
+  let where = null;
+  try { where = await area.checkServiceArea(address); } catch (e) { console.error('Alex leads: area check failed', e.message); }
+  if (!where || where.inside !== false) return false;
+  const lead = await getRecord(T.leads, leadId);
+  const f = lead.fields;
+  const agents = await alexActiveAgentIds();
+  const label = leadLabel(f);
+  const why = `${where.place}, about ${Math.round(where.km)}km from Ballarat (${where.how})`;
+  if (!(f[L.agent] || []).some(id => agents.has(id))) {
+    // Agent isn't on Alex: leave the card with them, just note it
+    await logActivity(lead.id, { summary: 'Looks to be outside our service area', detail: why, type: 'General', kind: 'Note' });
+    return false;
+  }
+  const state = { flow: 'newlead', phase: 'outside', outside: { place: where.place, km: where.km }, at: new Date().toISOString() };
+  const close = { [L.stage]: 'Lost / Not Progressing', [L_LOST_REASON]: OUTSIDE_REASON, [L_ALEX_STATUS]: 'Done' };
+  if (f[L.doNotContact] || !isTextableMobile(f[L.phone])) {
+    state.phase = 'done';
+    await setState(lead.id, state, close);
+    await logActivity(lead.id, { summary: 'Closed – outside our service area (not texted: ' + (f[L.doNotContact] ? 'Do Not Contact' : 'no mobile') + ')', detail: why, type: 'General', kind: 'History' });
+    noteUnqForSummary(`${label} – outside our area (${why}); not texted → closed`);
+    return true;
+  }
+  const text = outsideText(f);
+  const sid = await sendSMS(f[L.phone], text);
+  await logOut(lead, text, 'New lead', sid);
+  if (!f[L_FIRST_CONTACT]) close[L_FIRST_CONTACT] = new Date().toISOString();
+  await setState(lead.id, state, close);
+  await logActivity(lead.id, { summary: 'Closed – outside our service area', detail: why + '. Alex texted them and offered help if they are buying in the Ballarat area.', type: 'General', kind: 'History' });
+  noteUnqForSummary(`${label} – outside our area (${why}) → texted and closed`);
+  return true;
+}
+// Their reply to the outside-area text
+async function handleOutsideReply(lead, from, text) {
+  const f = lead.fields;
+  const state = getState(lead);
+  const label = leadLabel(f);
+  const first = firstName(f[L.name]);
+  const user = `Alex told this person their property (${state.outside ? state.outside.place : f[L.address] || 'their address'}) is outside the area we cover (about ${area.RADIUS_KM}km around Ballarat), ` +
+    `so we can't give accurate data and feedback on it, and asked them to let us know if they are looking to buy in the Ballarat area.\n` +
+    `THEY REPLIED: "${text}"\n\nReturn JSON only:\n` +
+    '{"wants_to_buy": true/false - true ONLY if they say they are looking (or might look) to buy in or around Ballarat,\n' +
+    ' "in_area_after_all": true/false - true if they say the property is actually in or near Ballarat, or the address we have is wrong,\n' +
+    ' "where": "the suburb or town they mention for that, or empty",\n' +
+    ' "wants_no_contact": true/false - true ONLY if they ask to be left alone / not contacted,\n' +
+    ' "buyer": {"suburbs": ["Ballarat suburbs they name"], "near_suburb": "if they say near/around a place, else empty", "property_types": ["House|Unit / Townhouse|Land|Lifestyle / Acreage|Rural|Investment"], "beds": number or null, "price_min": number or null, "price_max": number or null, "timeframe": "0–3 months|3–6 months|6–12 months|12+ months or empty", "other": "anything else they want, or empty"},\n' +
+    ' "reply_sms": "Alex\'s short reply. If wants_to_buy: thank them and say you\'ll set them up so they hear about suitable places around Ballarat, and that you\'ll be in touch with a couple of quick questions. If in_area_after_all: thank them and say you\'ll pass it to the team to check. If it is just thanks/ok: empty string. Never give a price opinion."}';
+  let out = {};
+  try { out = await claudeJSON(VOICE, user, 600); } catch (e) { console.error('Alex leads: outside reply read failed', e.message); }
+  if (out.wants_no_contact === true) {
+    await updateRecord(T.leads, lead.id, { [L.doNotContact]: true });
+    await sendSMS(from, OPT_OUT_ACK);
+    noteOptOutForSummary(`${f[L.name]} (outside-area enquiry)`);
+    state.phase = 'done'; await setState(lead.id, state);
+    return;
+  }
+  const replyWith = async msg => { msg = plainSMS(msg || ''); if (!msg) return; const sid = await sendSMS(from, msg); await logOut(lead, msg, 'Other', sid); };
+  if (out.wants_to_buy === true) {
+    const owner = (await agentOfLead(lead)) || (await unqOwner());
+    const b = out.buyer || {};
+    let res = '';
+    try {
+      res = await require('./alex-buyers').addBuyerFromAgent({ agent: owner, input: {
+        name: f[L.name], mobile: f[L.phone], email: f[L.email],
+        suburbs: b.suburbs || [], near_suburb: b.near_suburb || '', property_types: b.property_types || [], beds: b.beds,
+        price_min: b.price_min, price_max: b.price_max, timeframe: b.timeframe || '', other_requirements: b.other || '',
+        source_detail: 'Social enquiry – outside our area',
+        notes: `Came in from a social media property value post for a home outside our area (${state.outside ? state.outside.place : f[L.address] || ''}). Said they're looking to buy around Ballarat: "${text}"`
+      } });
+    } catch (e) { res = 'NOT ADDED: ' + e.message; }
+    await replyWith(out.reply_sms || `Thanks ${first || ''}, that's great. I'll set you up so you hear about suitable places around Ballarat, and I'll be in touch shortly with a couple of quick questions.`);
+    await logActivity(lead.id, { summary: /^(ADDED|UPDATED)/.test(res) ? 'Looking to buy in the Ballarat area – buyer brief started' : 'Said they are looking to buy, but the buyer brief could not be added', detail: res, type: 'General', kind: 'History' });
+    if (!/^(ADDED|UPDATED)/.test(res)) await sendSMS(approverMobile(), `${label} (outside our area) says they want to buy around Ballarat, but I couldn't add the buyer brief: ${res}`);
+    noteUnqForSummary(`${label} – outside our area, wants to buy around Ballarat → buyer brief`);
+    state.phase = 'buyer'; await setState(lead.id, state);
+    return;
+  }
+  if (out.in_area_after_all === true) {
+    await replyWith(out.reply_sms || `Thanks for letting me know ${first || ''}, I'll pass that on to the team to check.`);
+    const agent = await agentOfLead(lead);
+    await textAgent(agent, `${label} says their property is actually ${out.where ? 'in ' + out.where : 'in our area'} – I'd closed the card as outside our service area (${state.outside ? state.outside.place : ''}). If they're local, move the card back to New and give them a call. They said: "${text.slice(0, 160)}"`);
+    await logActivity(lead.id, { summary: 'Says the property is in our area after all – agent asked to check', detail: text, type: 'General', kind: 'History' });
+    state.phase = 'disputed'; await setState(lead.id, state);
+    return;
+  }
+  if (out.reply_sms) await replyWith(out.reply_sms);
+}
+
 // Queue a message for the card's agent: now in business hours, otherwise from 8am (noticeTick)
 async function noticeAgent(lead, text) {
   if (isBH(melbClock())) { await textAgent(await agentOfLead(lead), text); return 'agent texted'; }
@@ -2314,6 +2418,7 @@ async function handleGhlLead(from, body) {
       await sendSMS(approverMobile(), `New social media lead: ${g.name || ''} ${g.address || ''} ${g.mobile || ''}. GoHighLevel's agent "${g.agent || 'none'}" doesn't match anyone in Team – please allocate it in the Admin Inbox.`);
       return true;
     }
+    if (await maybeOutsideArea(rec.id, g.address)) { console.log('Alex leads: GHL lead ' + rec.id + ' outside our service area – texted and closed'); return true; }
     const res = unq ? await startUnqualifiedFlow(rec.id) : await startNewLeadFlow(rec.id, '');
     console.log('Alex leads: GHL lead created ' + rec.id + (unq ? ' (unqualified)' : '') + ' – ' + res);
     return true;
@@ -2347,6 +2452,8 @@ async function handleGhlLead(from, body) {
   }
   if (['Nurture', 'Lost / Not Progressing', 'Lost', 'Not to Progress'].includes(stage)) {
     // A fresh enquiry from a nurture / lost contact: back to New (Socials) and into the new-lead flow
+    if (Object.keys(upd).length) { await updateRecord(T.leads, existing.id, upd); for (const k of Object.keys(upd)) delete upd[k]; }
+    if (await maybeOutsideArea(existing.id, g.address || f[L.address])) return true;
     upd[L.stage] = unq ? UNQ_STAGE : NEW_SOCIAL;
     await updateRecord(T.leads, existing.id, Object.assign(upd, { [L_STATE]: unq ? '{"flow":"newlead","phase":"starting","unq":true}' : '{"flow":"newlead","phase":"starting"}' }));
     if (unq) { const r = await startUnqualifiedFlow(existing.id); console.log('Alex leads: returning unqualified enquiry ' + existing.id + ' – ' + r); return true; }
